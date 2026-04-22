@@ -276,21 +276,32 @@ async fn main() {
                             }
                          }
                      }
-                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Mdns(MdnsEvent::Discovered(peers))) => {
-                        for (peer_id, multiaddr) in peers {
-                            print_system(&format!("Discovered peer: {peer_id} at {multiaddr}"));
-                            swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-                            if !swarm.is_connected(&peer_id) {
-                                if let Err(e) = swarm.dial(multiaddr.clone()) {
-                                    eprintln!("Failed to dial {multiaddr}: {e}");
+                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Mdns(event)) => {
+                        println!("mDNS event triggered: {event:?}");
+                        match event {
+                            MdnsEvent::Discovered(peers) => {
+                                for (peer_id, multiaddr) in peers {
+                                    if peer_id == local_peer_id {
+                                        continue;
+                                    }
+                                    print_system(&format!("Discovered peer: {peer_id} at {multiaddr}"));
+                                    swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
+                                    if !swarm.is_connected(&peer_id) {
+                                        if let Err(e) = swarm.dial(multiaddr.clone()) {
+                                            eprintln!("Failed to dial {multiaddr}: {e}");
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Mdns(MdnsEvent::Expired(peers))) => {
-                        for (peer_id, _multiaddr) in peers {
-                            swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
-                            print_system(&format!("Peer expired: {peer_id}"));
+                            MdnsEvent::Expired(peers) => {
+                                for (peer_id, _multiaddr) in peers {
+                                    if peer_id == local_peer_id {
+                                        continue;
+                                    }
+                                    swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
+                                    print_system(&format!("Peer expired: {peer_id}"));
+                                }
+                            }
                         }
                     }
                     SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
