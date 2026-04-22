@@ -1,8 +1,17 @@
-use libp2p::gossipsub;
+use libp2p::{gossipsub, mdns};
 use libp2p::identity::Keypair;
+use libp2p::swarm::NetworkBehaviour;
+use libp2p::PeerId;
 use std::io;
 
-pub type OrinoxBehaviour = gossipsub::Behaviour;
+#[derive(NetworkBehaviour)]
+pub struct Behaviour {
+    pub gossipsub: gossipsub::Behaviour,
+    pub mdns: mdns::tokio::Behaviour,
+}
+
+pub type OrinoxBehaviour = Behaviour;
+pub type OrinoxBehaviourEvent = BehaviourEvent;
 pub const GOSSIPSUB_TOPIC: &str = "orinox-global";
 
 pub fn create_behaviour(keypair: &Keypair) -> Result<OrinoxBehaviour, io::Error> {
@@ -17,16 +26,20 @@ pub fn create_behaviour(keypair: &Keypair) -> Result<OrinoxBehaviour, io::Error>
         .build()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    let mut behaviour = gossipsub::Behaviour::new(
+    let mut gossipsub = gossipsub::Behaviour::new(
         gossipsub::MessageAuthenticity::Signed(keypair.clone()),
         config,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
-    behaviour
+    gossipsub
         .subscribe(&topic)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    Ok(behaviour)
+    let peer_id = PeerId::from_public_key(&keypair.public());
+    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+    Ok(Behaviour { gossipsub, mdns })
 }

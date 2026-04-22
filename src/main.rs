@@ -4,7 +4,7 @@ use libp2p::Multiaddr;
 use libp2p::PeerId;
 use libp2p::gossipsub;
 use libp2p::swarm::SwarmEvent;
-use orinox::behaviour::GOSSIPSUB_TOPIC;
+use orinox::behaviour::{GOSSIPSUB_TOPIC, OrinoxBehaviourEvent};
 use orinox::identity::get_or_create_identity;
 use orinox::swarm::{OrinoxSwarm, create_swarm};
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,7 @@ fn try_publish_hello(
 ) -> bool {
     match swarm
         .behaviour_mut()
+        .gossipsub
         .publish(chat_topic.clone(), hello_message.as_bytes())
     {
         Ok(_) => {
@@ -115,6 +116,7 @@ fn try_flush_pending_messages(
 
         match swarm
             .behaviour_mut()
+            .gossipsub
             .publish(chat_topic.clone(), message.payload.as_bytes().to_vec())
         {
             Ok(_) => println!("[you]: {} (sent)", message.display),
@@ -241,7 +243,9 @@ async fn main() {
                     SwarmEvent::ConnectionClosed { peer_id, .. } => {
                         print_system(&format!("Connection closed with {peer_id}"));
                     }
-                    SwarmEvent::Behaviour(gossipsub::Event::Subscribed { peer_id, topic }) => {
+                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Gossipsub(
+                        gossipsub::Event::Subscribed { peer_id, topic }
+                    )) => {
                         print_system(&format!("Peer {peer_id} subscribed to {topic}"));
                         if topic == chat_topic_hash {
                             if !hello_published {
@@ -249,11 +253,13 @@ async fn main() {
                             }
                         }
                     }
-                    SwarmEvent::Behaviour(gossipsub::Event::Message {
-                        propagation_source,
-                        message,
-                        ..
-                    }) => {
+                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Gossipsub(
+                        gossipsub::Event::Message {
+                            propagation_source,
+                            message,
+                            ..
+                        }
+                    )) => {
                         let sender = message.source.unwrap_or(propagation_source);
                         if sender == local_peer_id {
                             continue;
@@ -269,6 +275,7 @@ async fn main() {
                             }
                          }
                      }
+                    SwarmEvent::Behaviour(OrinoxBehaviourEvent::Mdns(_)) => {}
                     SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
                         match peer_id {
                             Some(peer_id) => eprintln!("Outgoing connection error to {peer_id}: {error}"),
@@ -336,6 +343,7 @@ async fn main() {
                         };
                         match swarm
                             .behaviour_mut()
+                            .gossipsub
                             .publish(chat_topic.clone(), payload.as_bytes().to_vec())
                         {
                             Ok(_) => println!("[you]: {text}"),
