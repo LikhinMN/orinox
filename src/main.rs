@@ -9,7 +9,7 @@ use orinox::behaviour::{GOSSIPSUB_TOPIC, OrinoxBehaviourEvent};
 use orinox::identity::get_or_create_identity;
 use orinox::swarm::{OrinoxSwarm, create_swarm};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::time::{self, Duration, MissedTickBehavior};
@@ -58,6 +58,7 @@ struct ChatMessage {
 struct PendingMessage {
     payload: String,
     display: String,
+    topic: gossipsub::IdentTopic,
 }
 
 fn format_peer_name(peer_id: &PeerId) -> String {
@@ -106,7 +107,6 @@ fn try_publish_hello(
 
 fn try_flush_pending_messages(
     swarm: &mut OrinoxSwarm,
-    chat_topic: &gossipsub::IdentTopic,
     pending_messages: &mut VecDeque<PendingMessage>,
 ) {
     let pending_count = pending_messages.len();
@@ -118,9 +118,9 @@ fn try_flush_pending_messages(
         match swarm
             .behaviour_mut()
             .gossipsub
-            .publish(chat_topic.clone(), message.payload.as_bytes().to_vec())
+            .publish(message.topic.clone(), message.payload.as_bytes().to_vec())
         {
-            Ok(_) => println!("[you]: {} (sent)", message.display),
+            Ok(_) => println!("[you]{} (sent)", message.display),
             Err(gossipsub::PublishError::InsufficientPeers) => {
                 pending_messages.push_front(message);
                 break;
@@ -173,6 +173,8 @@ async fn main() {
 
     let chat_topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
     let chat_topic_hash = chat_topic.hash();
+    let mut current_topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
+    let mut current_topic_name = GOSSIPSUB_TOPIC.to_string();
     let mut local_username = requested_name.unwrap_or_else(|| format_peer_name(&local_peer_id));
     let hello_payload = match build_chat_payload(
         &local_username,
@@ -186,6 +188,9 @@ async fn main() {
     };
     let mut hello_published = false;
     let mut pending_messages = VecDeque::new();
+    let mut known_peers = HashSet::new();
+    let mut joined_topics = HashSet::from([GOSSIPSUB_TOPIC.to_string()]);
+    let mut topic_names = HashMap::from([(chat_topic_hash.clone(), GOSSIPSUB_TOPIC.to_string())]);
 
     let mut swarm = match create_swarm(&keypair) {
         Ok(swarm) => swarm,
@@ -230,7 +235,7 @@ async fn main() {
     let mut retry_interval = time::interval(Duration::from_millis(500));
     retry_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     print_system(&format!(
-        "Type a message and press Enter to publish to {GOSSIPSUB_TOPIC} (commands: /name, /peers, /exit)"
+        "Type a message and press Enter to publish to {GOSSIPSUB_TOPIC} (commands: /name, /peers, /join, /leave, /current, /rooms, /exit)"
     ));
     print_prompt();
 
@@ -247,7 +252,11 @@ async fn main() {
                     SwarmEvent::Behaviour(OrinoxBehaviourEvent::Gossipsub(
                         gossipsub::Event::Subscribed { peer_id, topic }
                     )) => {
-                        print_system(&format!("Peer {peer_id} subscribed to {topic}"));
+                        let topic_label = topic_names
+                            .get(&topic)
+                            .cloned()
+                            .unwrap_or_else(|| topic.to_string());
+                        print_system(&format!("Peer {peer_id} joined {topic_label}"));
                         if topic == chat_topic_hash {
                             if !hello_published {
                                 hello_published = try_publish_hello(&mut swarm, &chat_topic, &hello_payload);
@@ -266,36 +275,50 @@ async fn main() {
                             continue;
                         }
 
+                        let topic_label = topic_names
+                            .get(&message.topic)
+                            .cloned()
+                            .unwrap_or_else(|| message.topic.to_string());
                         match serde_json::from_slice::<ChatMessage>(&message.data) {
                             Ok(chat) => {
-                                println!("[{}]: {}", chat.username, chat.message);
+                                println!("[{}][{}]: {}", chat.username, topic_label, chat.message);
                             }
                             Err(_) => {
                                 let fallback = String::from_utf8_lossy(&message.data);
-                                println!("[{sender}]: {fallback}");
+                                println!("[{sender}][{topic_label}]: {fallback}");
                             }
                          }
                      }
                     SwarmEvent::Behaviour(OrinoxBehaviourEvent::Mdns(event)) => {
-                        println!("mDNS event triggered: {event:?}");
                         match event {
                             MdnsEvent::Discovered(peers) => {
                                 for (peer_id, multiaddr) in peers {
                                     if peer_id == local_peer_id {
                                         continue;
                                     }
-                                    print_system(&format!("Discovered peer: {peer_id} at {multiaddr}"));
+                                    if known_peers.contains(&peer_id) {
+                                        continue;
+                                    }
+
+                                    known_peers.insert(peer_id);
+                                    print_system(&format!("Discovered peer: {peer_id}"));
                                     swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-                                    if !swarm.is_connected(&peer_id) {
-                                        if let Err(e) = swarm.dial(multiaddr.clone()) {
-                                            eprintln!("Failed to dial {multiaddr}: {e}");
-                                        }
+
+                                    if swarm.is_connected(&peer_id) {
+                                        continue;
+                                    }
+                                    print_system(&format!("Connecting to {peer_id} via {multiaddr}"));
+                                    if let Err(e) = swarm.dial(multiaddr.clone()) {
+                                        eprintln!("Failed to dial {multiaddr}: {e}");
                                     }
                                 }
                             }
                             MdnsEvent::Expired(peers) => {
                                 for (peer_id, _multiaddr) in peers {
                                     if peer_id == local_peer_id {
+                                        continue;
+                                    }
+                                    if !known_peers.remove(&peer_id) {
                                         continue;
                                     }
                                     swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
@@ -319,7 +342,7 @@ async fn main() {
                     _ => {}
                 }
 
-                try_flush_pending_messages(&mut swarm, &chat_topic, &mut pending_messages);
+                try_flush_pending_messages(&mut swarm, &mut pending_messages);
                 if !stdin_closed {
                     print_prompt();
                 }
@@ -361,6 +384,94 @@ async fn main() {
                              continue;
                         }
 
+                        if text == "/current" {
+                            print_system(&format!("Current room: {current_topic_name}"));
+                            print_prompt();
+                            continue;
+                        }
+
+                        if text == "/rooms" {
+                            let mut rooms: Vec<_> = joined_topics.iter().cloned().collect();
+                            rooms.sort();
+                            if rooms.is_empty() {
+                                print_system("No joined rooms.");
+                            } else {
+                                print_system(&format!("Joined rooms: {}", rooms.join(", ")));
+                            }
+                            print_prompt();
+                            continue;
+                        }
+
+                        if let Some(room_name) = text.strip_prefix("/join ") {
+                            let room_name = room_name.trim();
+                            if room_name.is_empty() {
+                                print_system("Usage: /join <room>");
+                                print_prompt();
+                                continue;
+                            }
+                            if room_name == current_topic_name {
+                                print_system(&format!("Already in room: {room_name}"));
+                                print_prompt();
+                                continue;
+                            }
+
+                            let new_topic = gossipsub::IdentTopic::new(room_name);
+                            let new_topic_hash = new_topic.hash();
+                            let needs_subscribe = !joined_topics.contains(room_name);
+                            if needs_subscribe {
+                                if let Err(e) = swarm.behaviour_mut().gossipsub.subscribe(&new_topic) {
+                                    eprintln!("Failed to join room {room_name}: {e}");
+                                    print_prompt();
+                                    continue;
+                                }
+                                joined_topics.insert(room_name.to_string());
+                                topic_names.insert(new_topic_hash.clone(), room_name.to_string());
+                            }
+
+                            if let Err(e) = swarm.behaviour_mut().gossipsub.unsubscribe(&current_topic) {
+                                eprintln!("Failed to leave room {current_topic_name}: {e}");
+                            } else {
+                                joined_topics.remove(&current_topic_name);
+                                topic_names.remove(&current_topic.hash());
+                            }
+
+                            current_topic = new_topic;
+                            current_topic_name = room_name.to_string();
+                            print_system(&format!("Joined room: {current_topic_name}"));
+                            print_prompt();
+                            continue;
+                         }
+
+                        if text == "/leave" {
+                            if current_topic_name == GOSSIPSUB_TOPIC {
+                                print_system("Already in the global room.");
+                                print_prompt();
+                                continue;
+                            }
+
+                            if let Err(e) = swarm.behaviour_mut().gossipsub.unsubscribe(&current_topic) {
+                                eprintln!("Failed to leave room {current_topic_name}: {e}");
+                            } else {
+                                joined_topics.remove(&current_topic_name);
+                                topic_names.remove(&current_topic.hash());
+                            }
+
+                            current_topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
+                            current_topic_name = GOSSIPSUB_TOPIC.to_string();
+                            if joined_topics.insert(GOSSIPSUB_TOPIC.to_string()) {
+                                if let Err(e) = swarm.behaviour_mut().gossipsub.subscribe(&current_topic) {
+                                    eprintln!("Failed to re-join global room: {e}");
+                                    joined_topics.remove(GOSSIPSUB_TOPIC);
+                                } else {
+                                    topic_names.insert(current_topic.hash(), GOSSIPSUB_TOPIC.to_string());
+                                }
+                            }
+
+                            print_system("Joined room: orinox-global");
+                            print_prompt();
+                            continue;
+                        }
+
                         let payload = match build_chat_payload(&local_username, text) {
                             Ok(payload) => payload,
                             Err(e) => {
@@ -372,20 +483,21 @@ async fn main() {
                         match swarm
                             .behaviour_mut()
                             .gossipsub
-                            .publish(chat_topic.clone(), payload.as_bytes().to_vec())
+                            .publish(current_topic.clone(), payload.as_bytes().to_vec())
                         {
-                            Ok(_) => println!("[you]: {text}"),
+                            Ok(_) => println!("[you][{current_topic_name}]: {text}"),
                             Err(gossipsub::PublishError::InsufficientPeers) => {
                                 eprintln!("Waiting for peers to join... Message queued.");
                                 pending_messages.push_back(PendingMessage {
                                     payload,
-                                    display: text.to_string(),
+                                    display: format!("[{current_topic_name}]: {text}"),
+                                    topic: current_topic.clone(),
                                 });
                             }
                             Err(e) => eprintln!("Failed to publish message: {e}"),
                         }
                         print_prompt();
-                    }
+                     }
                     Ok(None) => {
                         stdin_closed = true;
                         eprintln!("Standard input closed; continuing to process swarm events");
@@ -397,7 +509,7 @@ async fn main() {
                 }
             }
             _ = retry_interval.tick(), if !pending_messages.is_empty() => {
-                try_flush_pending_messages(&mut swarm, &chat_topic, &mut pending_messages);
+                try_flush_pending_messages(&mut swarm, &mut pending_messages);
                 if !stdin_closed {
                     print_prompt();
                 }
