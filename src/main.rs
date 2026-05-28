@@ -68,22 +68,6 @@ enum InputAction {
     Exit,
 }
 
-impl ChatState {
-    /// Resolve a display name for a peer: alias if set, otherwise short ID.
-    fn display_name(&self, peer_id: &PeerId) -> String {
-        if let Some(alias) = self.peer_aliases.get(peer_id) {
-            alias.clone()
-        } else {
-            format_peer_name(peer_id)
-        }
-    }
-
-    /// Check if a peer is banned.
-    fn is_banned(&self, peer_id: &PeerId) -> bool {
-        self.banned_peers.contains_key(&peer_id.to_string())
-    }
-}
-
 fn format_peer_name(peer_id: &PeerId) -> String {
     let peer_text = peer_id.to_string();
     let short = peer_text.chars().take(8).collect::<String>();
@@ -155,7 +139,7 @@ fn try_publish_hello(
         .publish(chat_topic.clone(), hello_message.as_bytes())
     {
         Ok(_) => {
-            state.print_system("Published hello message");
+            eprintln!("Published hello message");
             true
         }
         Err(gossipsub::PublishError::InsufficientPeers) => false,
@@ -166,18 +150,17 @@ fn try_publish_hello(
     }
 }
 
-pub fn try_flush_pending_messages(swarm: &mut OrinoxSwarm, state: &mut crate::state::ChatState) {
+pub fn try_flush_pending_messages(swarm: &mut OrinoxSwarm, state: &mut orinox::state::ChatState) {
     while let Some(message) = state.pending_messages.pop_front() {
         match swarm
             .behaviour_mut()
             .gossipsub
             .publish(message.topic.clone(), message.payload.clone())
         {
-            Ok(_) => state.print_message(
-                "you",
-                &state.current_topic_name,
-                &format!("{} (sent)", message.display),
-            ),
+            Ok(_) => {
+                let topic = state.current_topic_name.clone();
+                state.print_message("you", &topic, &format!("{} (sent)", message.display))
+            }
             Err(gossipsub::PublishError::InsufficientPeers) => {
                 state.pending_messages.push_front(message);
                 break;
@@ -252,10 +235,7 @@ fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str) {
 
     match std::fs::write(&dest, &decoded) {
         Ok(()) => {
-            state.print_system(&format!(
-                "📎 File from {sender} saved to {}",
-                dest.display()
-            ));
+            println!("📎 File from {sender} saved to {}", dest.display());
         }
         Err(e) => eprintln!("Failed to save file: {e}"),
     }
@@ -405,7 +385,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             ));
             for entry in &entries {
                 let ts = format_timestamp(entry.timestamp);
-                state.print_message(&entry.username, &state.current_topic_name, &entry.message);
+                let topic = state.current_topic_name.clone();
+                state.print_message(&entry.username, &topic, &entry.message);
             }
         }
         return InputAction::Continue;
@@ -438,7 +419,7 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             state.print_system("No aliases set.");
         } else {
             state.print_system("Peer aliases:");
-            let mut entries: Vec<_> = state.peer_aliases.iter().collect();
+            let mut entries: Vec<_> = state.peer_aliases.clone().into_iter().collect();
             entries.sort_by_key(|(_, alias)| alias.to_lowercase());
             for (peer_id, alias) in entries {
                 state.print_system(&format!("  - {alias} ({peer_id})"));
@@ -513,7 +494,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             state.print_system("No banned peers.");
         } else {
             state.print_system("Banned peers:");
-            for (peer_id, reason) in &state.banned_peers {
+            let cloned_bans = state.banned_peers.clone();
+            for (peer_id, reason) in cloned_bans {
                 state.print_system(&format!("  - {peer_id}: {reason}"));
             }
         }
@@ -662,9 +644,10 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             .publish(state.current_topic.clone(), payload.as_bytes().to_vec())
         {
             Ok(_) => {
+                let topic = state.current_topic_name.clone();
                 state.print_message(
                     "you",
-                    &state.current_topic_name,
+                    &topic,
                     &format!("📎 Sent file: {filename} ({} bytes)", data.len()),
                 );
             }
@@ -703,7 +686,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         .publish(state.current_topic.clone(), payload.as_bytes().to_vec())
     {
         Ok(_) => {
-            state.print_message("you", &state.current_topic_name, text);
+            let topic = state.current_topic_name.clone();
+            state.print_message("you", &topic, text);
             state.storage.append_history(&HistoryEntry {
                 username: state.local_username.clone(),
                 message: text.to_string(),
@@ -741,7 +725,7 @@ async fn main() {
     let keypair = match get_or_create_identity() {
         Ok(keypair) => keypair,
         Err(e) => {
-            state.print_system(&format!("Failed to initialize identity: {e}"));
+            eprintln!("Failed to initialize identity: {e}");
             std::process::exit(1);
         }
     };
@@ -752,7 +736,7 @@ async fn main() {
     let storage = match Storage::new(Path::new(".")) {
         Ok(s) => s,
         Err(e) => {
-            state.print_system(&format!("Failed to initialize storage: {e}"));
+            eprintln!("Failed to initialize storage: {e}");
             std::process::exit(1);
         }
     };
@@ -764,7 +748,7 @@ async fn main() {
         match build_chat_payload(&local_username, &format!("Hello from {local_username}")) {
             Ok(payload) => payload,
             Err(e) => {
-                state.print_system(&format!("Failed to build hello payload: {e}"));
+                eprintln!("Failed to build hello payload: {e}");
                 std::process::exit(1);
             }
         };
@@ -773,10 +757,10 @@ async fn main() {
     // Load persisted bans.
     let banned_peers = storage.load_bans();
     if !banned_peers.is_empty() {
-        state.print_system(&format!(
+        eprintln!(
             "Loaded {} banned peer(s) from blocked.json",
             banned_peers.len()
-        ));
+        );
     }
 
     // Load persisted rooms and build initial topic set.
@@ -797,6 +781,7 @@ async fn main() {
         banned_peers,
         storage,
         local_keypair: keypair.clone(),
+        messages: Vec::new(),
     };
 
     let mut swarm = match create_swarm(&keypair) {
@@ -896,26 +881,31 @@ async fn main() {
 
     state.print_system("Commands: /name, /peers, /join, /leave, /current, /rooms, /alias, /aliases, /dm, /send, /history, /ban, /unban, /bans, /exit");
 
-    if let Err(e) =
-        crate::tui_app::run_tui(&mut swarm, &mut state, |text, s, st| {
-            match handle_input(text, s, st) {
-                InputAction::Exit => false,
-                InputAction::Continue => true,
-            }
-        })
-        .await
+    if let Err(e) = orinox::tui_app::run_tui(
+        &mut swarm,
+        &mut state,
+        |text, s, st| match handle_input(text, s, st) {
+            InputAction::Exit => false,
+            InputAction::Continue => true,
+        },
+        |event, s, st, peers| {
+            handle_swarm_event(event, s, st, peers);
+        },
+        |s, st| {
+            try_flush_pending_messages(s, st);
+        },
+    )
+    .await
     {
         state.print_system(&format!("TUI Error: {}", e));
     }
 }
 
 pub fn handle_swarm_event(
-    event: libp2p::swarm::SwarmEvent<crate::swarm::OrinoxBehaviourEvent>,
-    swarm: &mut crate::swarm::OrinoxSwarm,
-    state: &mut crate::state::ChatState,
+    event: libp2p::swarm::SwarmEvent<orinox::behaviour::OrinoxBehaviourEvent>,
+    swarm: &mut orinox::swarm::OrinoxSwarm,
+    state: &mut orinox::state::ChatState,
     known_peers: &mut std::collections::HashSet<libp2p::PeerId>,
-    state: &mut ChatState,
-    known_peers: &mut HashSet<PeerId>,
 ) {
     let local_peer_id = state.local_peer_id;
     let chat_topic_hash = state.current_topic.hash();
@@ -970,27 +960,22 @@ pub fn handle_swarm_event(
             let is_dm = topic_label.starts_with("dm-");
 
             // Attempt to decrypt the payload if it's a DM.
-            let payload_bytes = if is_dm {
-                if let Ok(sender_ed25519) = crate::crypto::extract_ed25519_public(&sender) {
-                    if let Ok(decrypted) = crate::crypto::decrypt_message(
-                        &state.local_keypair,
-                        &sender_ed25519,
-                        &message.data,
-                    ) {
-                        decrypted
+            let mut payload_bytes = message.data.clone();
+            if is_dm {
+                if let Ok(secret) =
+                    orinox::crypto::derive_shared_secret(&state.local_keypair, &sender)
+                {
+                    if let Ok(dec) = orinox::crypto::decrypt_message(&secret, &payload_bytes) {
+                        payload_bytes = dec;
                     } else {
                         state.print_system(&format!("Failed to decrypt DM from {sender}"));
                         return;
                     }
                 } else {
-                    state.print_system(&format!(
-                        "Failed to extract public key for DM from {sender}"
-                    ));
+                    state.print_system(&format!("Failed to derive secret for DM from {sender}"));
                     return;
                 }
-            } else {
-                message.data.clone()
-            };
+            }
 
             match serde_json::from_slice::<ChatMessage>(&payload_bytes) {
                 Ok(chat) => {
@@ -1036,12 +1021,14 @@ pub fn handle_swarm_event(
                         }
 
                         // Log to history.
-                        state.storage.append_history(&crate::storage::HistoryEntry {
-                            username: chat.username,
-                            message: chat.message,
-                            timestamp: chat.timestamp,
-                            topic: topic_label.clone(),
-                        });
+                        state
+                            .storage
+                            .append_history(&orinox::storage::HistoryEntry {
+                                username: chat.username,
+                                message: chat.message,
+                                timestamp: chat.timestamp,
+                                topic: topic_label.clone(),
+                            });
                     }
                 }
                 Err(_) => {

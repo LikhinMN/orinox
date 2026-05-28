@@ -24,7 +24,7 @@ pub struct FilePayload {
 }
 
 pub struct PendingMessage {
-    pub payload: String,
+    pub payload: Vec<u8>,
     pub display: String,
     pub topic: gossipsub::IdentTopic,
 }
@@ -40,6 +40,7 @@ pub struct ChatState {
     pub peer_aliases: HashMap<PeerId, String>,
     pub banned_peers: HashMap<String, String>,
     pub storage: Storage,
+    pub local_keypair: libp2p::identity::Keypair,
 
     // TUI additions
     pub messages: Vec<DisplayMessage>,
