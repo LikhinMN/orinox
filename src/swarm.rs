@@ -6,9 +6,15 @@ use std::time::Duration;
 
 pub type OrinoxSwarm = Swarm<OrinoxBehaviour>;
 
-pub fn create_swarm(
-    keypair: &libp2p::identity::Keypair,
-) -> Result<OrinoxSwarm, io::Error> {
+/// Build and return a fully configured Orinox swarm.
+///
+/// Composes the TCP/Noise/Yamux transport with the gossipsub + mDNS behaviour
+/// and sets an idle connection timeout of 1 hour.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if the transport or behaviour cannot be created.
+pub fn create_swarm(keypair: &libp2p::identity::Keypair) -> Result<OrinoxSwarm, io::Error> {
     let peer_id = libp2p::PeerId::from_public_key(&keypair.public());
     let transport = build_tcp_transport(keypair)?;
     let behaviour = create_behaviour(keypair)?;

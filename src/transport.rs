@@ -5,6 +5,12 @@ use libp2p::identity::Keypair;
 use libp2p::{PeerId, Transport, noise, tcp, yamux};
 use std::io;
 
+/// Build a TCP transport with Noise authentication and Yamux multiplexing.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if the Noise configuration cannot be created from the
+/// provided keypair.
 pub fn build_tcp_transport(
     keypair: &Keypair,
 ) -> Result<Boxed<(PeerId, StreamMuxerBox)>, io::Error> {
