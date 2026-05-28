@@ -4,33 +4,31 @@ use std::io;
 
 use libp2p::PeerId;
 use libp2p::identity::Keypair;
+use libp2p::kad::store::MemoryStore;
 use libp2p::swarm::NetworkBehaviour;
-use libp2p::{gossipsub, mdns};
+use libp2p::{dcutr, gossipsub, identify, kad, mdns, relay};
 
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
     pub gossipsub: gossipsub::Behaviour,
     pub mdns: mdns::tokio::Behaviour,
+    pub kademlia: kad::Behaviour<MemoryStore>,
+    pub relay_client: relay::client::Behaviour,
+    pub dcutr: dcutr::Behaviour,
+    pub identify: identify::Behaviour,
 }
 
 pub type OrinoxBehaviour = Behaviour;
 pub type OrinoxBehaviourEvent = BehaviourEvent;
 pub const GOSSIPSUB_TOPIC: &str = "orinox-global";
 
-/// Create the composite network behaviour (gossipsub + mDNS) for an Orinox node.
-///
-/// Subscribes to the default [`GOSSIPSUB_TOPIC`] on creation.
-///
-/// # Errors
-///
-/// Returns an `io::Error` if:
-/// - The gossipsub configuration is invalid.
-/// - The gossipsub behaviour cannot be created.
-/// - Subscription to the default topic fails.
-/// - The mDNS behaviour cannot be initialised.
-pub fn create_behaviour(keypair: &Keypair) -> Result<OrinoxBehaviour, io::Error> {
-    // Derive message IDs from source + sequence number + data to ensure
-    // identical message text from different peers is not silently deduplicated.
+/// Create the composite network behaviour for an Orinox node.
+pub fn create_behaviour(
+    keypair: &Keypair,
+) -> Result<(OrinoxBehaviour, relay::client::Transport), io::Error> {
+    let peer_id = PeerId::from_public_key(&keypair.public());
+
+    // 1. Gossipsub
     let message_id_fn = |message: &gossipsub::Message| {
         let mut hasher = DefaultHasher::new();
         if let Some(ref peer_id) = message.source {
@@ -59,9 +57,34 @@ pub fn create_behaviour(keypair: &Keypair) -> Result<OrinoxBehaviour, io::Error>
         .subscribe(&topic)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    let peer_id = PeerId::from_public_key(&keypair.public());
+    // 2. mDNS
     let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    Ok(Behaviour { gossipsub, mdns })
+    // 3. Kademlia
+    let store = MemoryStore::new(peer_id);
+    let kademlia_config = kad::Config::new(libp2p::StreamProtocol::new("/orinox/kad/1.0.0"));
+    let kademlia = kad::Behaviour::with_config(peer_id, store, kademlia_config);
+
+    // 4. Relay Client & DCUtR
+    let (relay_transport, relay_client) = relay::client::new(peer_id);
+    let dcutr = dcutr::Behaviour::new(peer_id);
+
+    // 5. Identify
+    let identify = identify::Behaviour::new(identify::Config::new(
+        "/orinox/1.0.0".into(),
+        keypair.public(),
+    ));
+
+    Ok((
+        Behaviour {
+            gossipsub,
+            mdns,
+            kademlia,
+            relay_client,
+            dcutr,
+            identify,
+        },
+        relay_transport,
+    ))
 }

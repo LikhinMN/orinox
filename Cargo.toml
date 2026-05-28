@@ -5,13 +5,21 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
-libp2p = { version = "0.54", features = ["tcp", "noise", "yamux", "tokio", "gossipsub", "mdns", "macros"] }
+libp2p = { version = "0.54", features = ["tcp", "noise", "yamux", "tokio", "gossipsub", "mdns", "kad", "macros", "ed25519", "relay", "identify", "dcutr"] }
 tokio = { version = "1.0", features = ["full"] }
 futures = "0.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+ratatui = "0.26"
+crossterm = { version = "0.27", features = ["event-stream"] }
+tui-input = "0.8"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+chacha20poly1305 = "0.10.1"
+curve25519-dalek = "4.1.3"
+rand = "0.10.1"
 
 [dev-dependencies]
 tempfile = "3.13.0"
