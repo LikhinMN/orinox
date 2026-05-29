@@ -183,7 +183,12 @@ fn resolve_peer(input: &str, state: &ChatState) -> Option<PeerId> {
 }
 
 /// Handle the received file payload: save to `.orinox/received_files/`.
-fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str, state: &mut ChatState) {
+fn handle_received_file(
+    storage_base: &Path,
+    file: &FilePayload,
+    sender: &str,
+    state: &mut ChatState,
+) {
     let recv_dir = storage_base.join(".orinox").join("received_files");
     if std::fs::create_dir_all(&recv_dir).is_err() {
         state.print_system("Failed to create received_files directory");
@@ -207,7 +212,10 @@ fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str, s
 
     match std::fs::write(&dest, &decoded) {
         Ok(()) => {
-            state.print_system(&format!("📎 File from {sender} saved to {}", dest.display()));
+            state.print_system(&format!(
+                "📎 File from {sender} saved to {}",
+                dest.display()
+            ));
         }
         Err(e) => state.print_system(&format!("Failed to save file: {e}")),
     }
@@ -357,7 +365,12 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             ));
             for entry in &entries {
                 let topic = state.current_topic_name.clone();
-                state.print_message_with_timestamp(&entry.username, &topic, &entry.message, entry.timestamp);
+                state.print_message_with_timestamp(
+                    &entry.username,
+                    &topic,
+                    &entry.message,
+                    entry.timestamp,
+                );
             }
         }
         return InputAction::Continue;
@@ -640,7 +653,9 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         state.print_system("Orinox Command Reference:");
         state.print_system("  /name <new_name>        - Change your username");
         state.print_system("  /join <room_name>       - Join/switch to a chat room");
-        state.print_system("  /leave                  - Leave the current room and return to global");
+        state.print_system(
+            "  /leave                  - Leave the current room and return to global",
+        );
         state.print_system("  /rooms                  - List all joined rooms");
         state.print_system("  /current                - Show the active room name");
         state.print_system("  /peers                  - List currently connected peers");
@@ -1027,9 +1042,19 @@ pub fn handle_swarm_event(
                         handle_received_file(Path::new("."), &file_data, &display_sender, state);
                     } else {
                         if is_dm {
-                            state.print_message_with_timestamp(&display_sender, "DM", &chat.message, chat.timestamp);
+                            state.print_message_with_timestamp(
+                                &display_sender,
+                                "DM",
+                                &chat.message,
+                                chat.timestamp,
+                            );
                         } else {
-                            state.print_message_with_timestamp(&display_sender, &topic_label, &chat.message, chat.timestamp);
+                            state.print_message_with_timestamp(
+                                &display_sender,
+                                &topic_label,
+                                &chat.message,
+                                chat.timestamp,
+                            );
                         }
 
                         // Log to history.
@@ -1102,27 +1127,21 @@ pub fn handle_swarm_event(
                     is_new_peer,
                     addresses,
                     ..
-                } => {
-                    if is_new_peer && peer != local_peer_id {
-                        if !known_peers.contains(&peer) {
-                            known_peers.insert(peer);
-                            let display = state.display_name(&peer);
-                            state.print_system(&format!(
-                                "Discovered peer via Kademlia: {display} ({peer})"
-                            ));
-                            swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer);
+                } if is_new_peer && peer != local_peer_id && !known_peers.contains(&peer) => {
+                    known_peers.insert(peer);
+                    let display = state.display_name(&peer);
+                    state.print_system(&format!(
+                        "Discovered peer via Kademlia: {display} ({peer})"
+                    ));
+                    swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer);
 
-                            if !swarm.is_connected(&peer) {
-                                for addr in addresses.iter() {
-                                    state.print_system(&format!(
-                                        "Connecting to {display} via {}",
-                                        addr.clone()
-                                    ));
-                                    let _ = swarm.dial(addr.clone());
-                                    // Only dial the first one to avoid spamming
-                                    break;
-                                }
-                            }
+                    if !swarm.is_connected(&peer) {
+                        let first_addr = addresses.iter().next();
+                        if let Some(addr) = first_addr {
+                            state.print_system(&format!(
+                                "Connecting to {display} via {addr}"
+                            ));
+                            let _ = swarm.dial(addr.clone());
                         }
                     }
                 }
@@ -1131,13 +1150,10 @@ pub fn handle_swarm_event(
         }
         SwarmEvent::Behaviour(OrinoxBehaviourEvent::Identify(event)) => {
             use libp2p::identify;
-            match event {
-                identify::Event::Received { peer_id, info, .. } => {
-                    for addr in info.listen_addrs {
-                        swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
-                    }
+            if let identify::Event::Received { peer_id, info, .. } = event {
+                for addr in info.listen_addrs {
+                    swarm.behaviour_mut().kademlia.add_address(&peer_id, addr);
                 }
-                _ => {}
             }
         }
         SwarmEvent::Behaviour(OrinoxBehaviourEvent::RelayClient(_event)) => {

@@ -17,6 +17,7 @@ pub struct DisplayMessage {
     pub is_system: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     f: &mut Frame,
     messages: &[DisplayMessage],
@@ -140,11 +141,8 @@ pub fn render(
         format!("Chat ({})", current_topic)
     };
 
-    let messages_widget = List::new(visible_msg_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title),
-    );
+    let messages_widget =
+        List::new(visible_msg_items).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(messages_widget, right_chunks[0]);
 
     // 4. Input Box (bottom right)
