@@ -40,6 +40,7 @@ where
 
     let mut event_stream = EventStream::new();
     let mut input = tui_input::Input::default();
+    let mut in_progress_input = String::new();
 
     // Timer for pending messages
     let mut retry_interval = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -63,6 +64,7 @@ where
                 &state.joined_topics,
                 &peers,
                 &state.local_username,
+                state.scroll_offset,
             );
         })?;
 
@@ -72,18 +74,66 @@ where
                 if let Some(Ok(event)) = crossterm_event {
                     match event {
                         CrosstermEvent::Key(key) => {
-                            if key.code == KeyCode::Enter {
-                                let text = input.value().to_string();
-                                input.reset();
-                                if !text.trim().is_empty() {
-                                    if !handle_input_fn(&text, swarm, state) {
-                                        should_quit = true;
+                            match key.code {
+                                KeyCode::Enter => {
+                                    let text = input.value().to_string();
+                                    input.reset();
+                                    state.scroll_offset = 0;
+                                    state.history_index = None;
+                                    in_progress_input.clear();
+                                    if !text.trim().is_empty() {
+                                        // Save to input history (prevent consecutive duplicates)
+                                        if state.input_history.is_empty() || state.input_history.last() != Some(&text) {
+                                            state.input_history.push(text.clone());
+                                        }
+                                        if !handle_input_fn(&text, swarm, state) {
+                                            should_quit = true;
+                                        }
                                     }
                                 }
-                            } else if key.code == KeyCode::Esc {
-                                should_quit = true;
-                            } else {
-                                input.handle_event(&CrosstermEvent::Key(key));
+                                KeyCode::Esc => {
+                                    should_quit = true;
+                                }
+                                KeyCode::PageUp => {
+                                    state.scroll_offset = state.scroll_offset.saturating_add(5);
+                                }
+                                KeyCode::PageDown => {
+                                    state.scroll_offset = state.scroll_offset.saturating_sub(5);
+                                }
+                                KeyCode::Up => {
+                                    if !state.input_history.is_empty() {
+                                        match state.history_index {
+                                            None => {
+                                                in_progress_input = input.value().to_string();
+                                                let new_idx = state.input_history.len() - 1;
+                                                state.history_index = Some(new_idx);
+                                                input = tui_input::Input::new(state.input_history[new_idx].clone());
+                                            }
+                                            Some(idx) => {
+                                                if idx > 0 {
+                                                    let new_idx = idx - 1;
+                                                    state.history_index = Some(new_idx);
+                                                    input = tui_input::Input::new(state.input_history[new_idx].clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                KeyCode::Down => {
+                                    if let Some(idx) = state.history_index {
+                                        if idx < state.input_history.len() - 1 {
+                                            let new_idx = idx + 1;
+                                            state.history_index = Some(new_idx);
+                                            input = tui_input::Input::new(state.input_history[new_idx].clone());
+                                        } else {
+                                            state.history_index = None;
+                                            input = tui_input::Input::new(in_progress_input.clone());
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    input.handle_event(&CrosstermEvent::Key(key));
+                                }
                             }
                         }
                         _ => {}

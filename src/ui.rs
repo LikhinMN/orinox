@@ -25,6 +25,7 @@ pub fn render(
     joined_topics: &HashSet<String>,
     peers: &[String],
     local_name: &str,
+    scroll_offset: usize,
 ) {
     let size = f.size();
 
@@ -121,19 +122,28 @@ pub fn render(
         })
         .collect();
 
-    // Scroll to bottom manually (simplistic approach: just slice to what fits)
+    // Scrollback rendering slice
+    let total_messages = msg_items.len();
     let messages_height = right_chunks[0].height.saturating_sub(2) as usize;
-    let start_idx = if msg_items.len() > messages_height {
-        msg_items.len() - messages_height
+    let max_scroll = total_messages.saturating_sub(messages_height);
+    let clamped_scroll = scroll_offset.min(max_scroll);
+
+    let start_idx = total_messages
+        .saturating_sub(messages_height)
+        .saturating_sub(clamped_scroll);
+    let end_idx = total_messages.saturating_sub(clamped_scroll);
+    let visible_msg_items = msg_items[start_idx..end_idx].to_vec();
+
+    let title = if clamped_scroll > 0 {
+        format!("Chat ({}) [Scrolled Up: {}]", current_topic, clamped_scroll)
     } else {
-        0
+        format!("Chat ({})", current_topic)
     };
-    let visible_msg_items = msg_items[start_idx..].to_vec();
 
     let messages_widget = List::new(visible_msg_items).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!("Chat ({})", current_topic)),
+            .title(title),
     );
     f.render_widget(messages_widget, right_chunks[0]);
 

@@ -150,4 +150,44 @@ impl Storage {
             Err(_) => HashMap::new(),
         }
     }
+
+    // ── Alias list ──────────────────────────────────────────────────────
+
+    fn aliases_file(&self) -> PathBuf {
+        self.base.join("aliases.json")
+    }
+
+    /// Save the map of peer aliases.
+    pub fn save_aliases(&self, aliases: &HashMap<libp2p::PeerId, String>) {
+        let string_map: HashMap<String, String> = aliases
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        if let Ok(json) = serde_json::to_string_pretty(&string_map) {
+            let _ = fs::write(self.aliases_file(), json);
+        }
+    }
+
+    /// Load saved peer aliases.
+    pub fn load_aliases(&self) -> HashMap<libp2p::PeerId, String> {
+        let path = self.aliases_file();
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => return HashMap::new(),
+        };
+        let string_map: HashMap<String, String> = match serde_json::from_str(&content) {
+            Ok(m) => m,
+            Err(_) => return HashMap::new(),
+        };
+        string_map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if let Ok(peer_id) = k.parse::<libp2p::PeerId>() {
+                    Some((peer_id, v))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 }

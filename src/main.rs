@@ -1,8 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{Local, TimeZone, Utc};
+use chrono::Utc;
 use clap::{Parser, ValueEnum};
-use futures::StreamExt;
 use libp2p::Multiaddr;
 use libp2p::PeerId;
 use libp2p::gossipsub;
@@ -12,12 +11,8 @@ use orinox::behaviour::{GOSSIPSUB_TOPIC, OrinoxBehaviourEvent};
 use orinox::identity::get_or_create_identity;
 use orinox::storage::{HistoryEntry, Storage};
 use orinox::swarm::{OrinoxSwarm, create_swarm};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::path::Path;
-use tokio::io::{self, AsyncBufReadExt, BufReader};
-use tokio::time::{self, Duration, MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
 const MAX_FILE_SIZE: u64 = 512 * 1024; // 512 KiB limit for file transfers
@@ -74,21 +69,6 @@ fn format_peer_name(peer_id: &PeerId) -> String {
     format!("user_{short}")
 }
 
-/// Format a UTC epoch-millis timestamp into local `[HH:MM]` display.
-fn format_timestamp(epoch_ms: Option<i64>) -> String {
-    match epoch_ms {
-        Some(ms) => {
-            let utc_dt = Utc
-                .timestamp_millis_opt(ms)
-                .single()
-                .unwrap_or_else(Utc::now);
-            let local_dt = utc_dt.with_timezone(&Local);
-            format!("[{}]", local_dt.format("%H:%M"))
-        }
-        None => String::new(),
-    }
-}
-
 fn now_epoch_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
@@ -119,17 +99,9 @@ fn build_file_payload(
     })
 }
 
-fn print_system(message: &str) {
-    println!("[system] {message}");
-}
-
-fn print_prompt() {
-    print!("> ");
-    let _ = std::io::stdout().flush();
-}
-
 fn try_publish_hello(
     swarm: &mut OrinoxSwarm,
+    state: &mut orinox::state::ChatState,
     chat_topic: &gossipsub::IdentTopic,
     hello_message: &str,
 ) -> bool {
@@ -139,12 +111,12 @@ fn try_publish_hello(
         .publish(chat_topic.clone(), hello_message.as_bytes())
     {
         Ok(_) => {
-            eprintln!("Published hello message");
+            state.print_system("Published hello message");
             true
         }
         Err(gossipsub::PublishError::InsufficientPeers) => false,
         Err(e) => {
-            eprintln!("Failed to publish hello message: {e}");
+            state.print_system(&format!("Failed to publish hello message: {e}"));
             false
         }
     }
@@ -211,17 +183,17 @@ fn resolve_peer(input: &str, state: &ChatState) -> Option<PeerId> {
 }
 
 /// Handle the received file payload: save to `.orinox/received_files/`.
-fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str) {
+fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str, state: &mut ChatState) {
     let recv_dir = storage_base.join(".orinox").join("received_files");
     if std::fs::create_dir_all(&recv_dir).is_err() {
-        eprintln!("Failed to create received_files directory");
+        state.print_system("Failed to create received_files directory");
         return;
     }
 
     let decoded = match BASE64.decode(&file.data) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Failed to decode file data: {e}");
+            state.print_system(&format!("Failed to decode file data: {e}"));
             return;
         }
     };
@@ -235,9 +207,9 @@ fn handle_received_file(storage_base: &Path, file: &FilePayload, sender: &str) {
 
     match std::fs::write(&dest, &decoded) {
         Ok(()) => {
-            println!("📎 File from {sender} saved to {}", dest.display());
+            state.print_system(&format!("📎 File from {sender} saved to {}", dest.display()));
         }
-        Err(e) => eprintln!("Failed to save file: {e}"),
+        Err(e) => state.print_system(&format!("Failed to save file: {e}")),
     }
 }
 
@@ -384,9 +356,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
                 state.current_topic_name
             ));
             for entry in &entries {
-                let ts = format_timestamp(entry.timestamp);
                 let topic = state.current_topic_name.clone();
-                state.print_message(&entry.username, &topic, &entry.message);
+                state.print_message_with_timestamp(&entry.username, &topic, &entry.message, entry.timestamp);
             }
         }
         return InputAction::Continue;
@@ -405,6 +376,7 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         match resolve_peer(peer_input, state) {
             Some(peer_id) => {
                 state.peer_aliases.insert(peer_id, alias.to_string());
+                state.storage.save_aliases(&state.peer_aliases);
                 state.print_system(&format!("Alias set: {peer_id} → {alias}"));
             }
             None => {
@@ -664,10 +636,33 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         return InputAction::Continue;
     }
 
+    if text == "/help" {
+        state.print_system("Orinox Command Reference:");
+        state.print_system("  /name <new_name>        - Change your username");
+        state.print_system("  /join <room_name>       - Join/switch to a chat room");
+        state.print_system("  /leave                  - Leave the current room and return to global");
+        state.print_system("  /rooms                  - List all joined rooms");
+        state.print_system("  /current                - Show the active room name");
+        state.print_system("  /peers                  - List currently connected peers");
+        state.print_system("  /alias <peer> <name>    - Assign a human-readable alias to a PeerId");
+        state.print_system("  /aliases                - Show all set peer aliases");
+        state.print_system("  /dm <peer> <msg>        - Send an encrypted direct message");
+        state.print_system("  /send <file_path>       - Share a file (up to 512 KiB) in the room");
+        state.print_system("  /history [N]            - View last N messages (default 20)");
+        state.print_system("  /ban <peer> [reason]    - Ignore messages from a peer");
+        state.print_system("  /unban <peer>           - Stop ignoring a peer");
+        state.print_system("  /bans                   - List ignored peers");
+        state.print_system("  /exit                   - Close the application");
+        state.print_system("Navigation Keybindings:");
+        state.print_system("  PageUp / PageDown       - Scroll chat message view");
+        state.print_system("  Up / Down arrows        - Cycle through input history");
+        return InputAction::Continue;
+    }
+
     // Catch unrecognized slash commands before treating as a chat message.
     if text.starts_with('/') {
         state.print_system(&format!(
-            "Unknown command: {text}. Available: /name, /peers, /join, /leave, /current, /rooms, /alias, /aliases, /dm, /send, /history, /ban, /unban, /bans, /exit"
+            "Unknown command: {text}. Available: /help, /name, /peers, /join, /leave, /current, /rooms, /alias, /aliases, /dm, /send, /history, /ban, /unban, /bans, /exit"
         ));
         return InputAction::Continue;
     }
@@ -744,15 +739,6 @@ async fn main() {
     let chat_topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
     let chat_topic_hash = chat_topic.hash();
     let local_username = requested_name.unwrap_or_else(|| format_peer_name(&local_peer_id));
-    let hello_payload =
-        match build_chat_payload(&local_username, &format!("Hello from {local_username}")) {
-            Ok(payload) => payload,
-            Err(e) => {
-                eprintln!("Failed to build hello payload: {e}");
-                std::process::exit(1);
-            }
-        };
-    let mut hello_published = false;
 
     // Load persisted bans.
     let banned_peers = storage.load_bans();
@@ -760,6 +746,15 @@ async fn main() {
         eprintln!(
             "Loaded {} banned peer(s) from blocked.json",
             banned_peers.len()
+        );
+    }
+
+    // Load persisted aliases.
+    let peer_aliases = storage.load_aliases();
+    if !peer_aliases.is_empty() {
+        eprintln!(
+            "Loaded {} peer alias(es) from aliases.json",
+            peer_aliases.len()
         );
     }
 
@@ -777,10 +772,14 @@ async fn main() {
         joined_topics,
         topic_names,
         pending_messages: VecDeque::new(),
-        peer_aliases: HashMap::new(),
+        peer_aliases,
         banned_peers,
         storage,
         local_keypair: keypair.clone(),
+        hello_published: false,
+        scroll_offset: 0,
+        input_history: Vec::new(),
+        history_index: None,
         messages: Vec::new(),
     };
 
@@ -908,9 +907,6 @@ pub fn handle_swarm_event(
     known_peers: &mut std::collections::HashSet<libp2p::PeerId>,
 ) {
     let local_peer_id = state.local_peer_id;
-    let chat_topic_hash = state.current_topic.hash();
-    let mut hello_published = false;
-    let chat_topic = state.current_topic.clone();
 
     match event {
         SwarmEvent::ConnectionEstablished {
@@ -934,6 +930,34 @@ pub fn handle_swarm_event(
                 .unwrap_or_else(|| topic.to_string());
             let display = state.display_name(&peer_id);
             state.print_system(&format!("{display} joined {topic_label}"));
+
+            if !state.hello_published && topic_label == GOSSIPSUB_TOPIC {
+                let hello_payload = match build_chat_payload(
+                    &state.local_username,
+                    &format!("Hello from {}", state.local_username),
+                ) {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        state.print_system(&format!("Failed to build hello payload: {e}"));
+                        String::new()
+                    }
+                };
+                if !hello_payload.is_empty() {
+                    let global_topic = gossipsub::IdentTopic::new(GOSSIPSUB_TOPIC);
+                    if try_publish_hello(swarm, state, &global_topic, &hello_payload) {
+                        state.hello_published = true;
+                        // Also show the message locally
+                        let text = format!("Hello from {}", state.local_username);
+                        state.print_message("you", GOSSIPSUB_TOPIC, &text);
+                        state.storage.append_history(&HistoryEntry {
+                            username: state.local_username.clone(),
+                            message: text,
+                            timestamp: Some(now_epoch_ms()),
+                            topic: GOSSIPSUB_TOPIC.to_string(),
+                        });
+                    }
+                }
+            }
         }
         SwarmEvent::Behaviour(OrinoxBehaviourEvent::Gossipsub(gossipsub::Event::Message {
             propagation_source,
@@ -980,44 +1004,32 @@ pub fn handle_swarm_event(
             match serde_json::from_slice::<ChatMessage>(&payload_bytes) {
                 Ok(chat) => {
                     let display_sender = state.display_name(&sender);
-                    let ts = if let Some(ms) = chat.timestamp {
-                        let utc = chrono::Utc
-                            .timestamp_millis_opt(ms)
-                            .single()
-                            .unwrap_or_else(chrono::Utc::now);
-                        let local = utc.with_timezone(&chrono::Local);
-                        format!("[{}] ", local.format("%H:%M"))
-                    } else {
-                        "".to_string()
-                    };
 
                     if let Some(file_data) = chat.file {
                         let file_size = file_data.size;
                         if is_dm {
-                            state.print_message(
+                            state.print_message_with_timestamp(
                                 &display_sender,
                                 "DM",
                                 &format!("Sent file {} ({} bytes)", file_data.filename, file_size),
+                                chat.timestamp,
                             );
                         } else {
-                            state.print_message(
+                            state.print_message_with_timestamp(
                                 &display_sender,
                                 &topic_label,
                                 &format!("Sent file {} ({} bytes)", file_data.filename, file_size),
+                                chat.timestamp,
                             );
                         }
 
-                        // We do not save to disk automatically here to avoid spam/malware,
-                        // but normally we would prompt or save to a known dir.
-                        state.print_system(&format!(
-                            "Received file {}. (auto-save not implemented)",
-                            file_data.filename
-                        ));
+                        // Auto-save the file to received_files directory
+                        handle_received_file(Path::new("."), &file_data, &display_sender, state);
                     } else {
                         if is_dm {
-                            state.print_message(&display_sender, "DM", &chat.message);
+                            state.print_message_with_timestamp(&display_sender, "DM", &chat.message, chat.timestamp);
                         } else {
-                            state.print_message(&display_sender, &topic_label, &chat.message);
+                            state.print_message_with_timestamp(&display_sender, &topic_label, &chat.message, chat.timestamp);
                         }
 
                         // Log to history.
@@ -1128,10 +1140,10 @@ pub fn handle_swarm_event(
                 _ => {}
             }
         }
-        SwarmEvent::Behaviour(OrinoxBehaviourEvent::RelayClient(event)) => {
+        SwarmEvent::Behaviour(OrinoxBehaviourEvent::RelayClient(_event)) => {
             // Relay client events can be logged if needed
         }
-        SwarmEvent::Behaviour(OrinoxBehaviourEvent::Dcutr(event)) => {
+        SwarmEvent::Behaviour(OrinoxBehaviourEvent::Dcutr(_event)) => {
             // DCUtR events can be logged if needed
         }
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => match peer_id {

@@ -1,4 +1,4 @@
-use chrono::{Local, TimeZone, Utc};
+use chrono::Utc;
 use libp2p::{PeerId, gossipsub};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -41,6 +41,10 @@ pub struct ChatState {
     pub banned_peers: HashMap<String, String>,
     pub storage: Storage,
     pub local_keypair: libp2p::identity::Keypair,
+    pub hello_published: bool,
+    pub scroll_offset: usize,
+    pub input_history: Vec<String>,
+    pub history_index: Option<usize>,
 
     // TUI additions
     pub messages: Vec<DisplayMessage>,
@@ -76,8 +80,18 @@ impl ChatState {
     }
 
     pub fn print_message(&mut self, sender: &str, topic: &str, content: &str) {
+        self.print_message_with_timestamp(sender, topic, content, None);
+    }
+
+    pub fn print_message_with_timestamp(
+        &mut self,
+        sender: &str,
+        topic: &str,
+        content: &str,
+        timestamp: Option<i64>,
+    ) {
         self.messages.push(DisplayMessage {
-            timestamp: Some(Utc::now().timestamp_millis()),
+            timestamp: timestamp.or_else(|| Some(Utc::now().timestamp_millis())),
             sender: sender.to_string(),
             topic: topic.to_string(),
             content: content.to_string(),
