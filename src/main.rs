@@ -730,12 +730,54 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
 
         let temp_filename = format!(".tmp_{}", offer.file_id);
         let temp_path = recv_dir.join(temp_filename);
-        let file_handle = match std::fs::File::create(&temp_path) {
-            Ok(f) => f,
-            Err(e) => {
-                state.print_system(&format!("Failed to create temporary file: {e}"));
+
+        use std::io::Seek;
+        let (file_handle, start_chunk_index, received_bytes) = if temp_path.exists() {
+            let metadata = match std::fs::metadata(&temp_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    state.print_system(&format!("Failed to read temporary file metadata: {e}"));
+                    return InputAction::Continue;
+                }
+            };
+            let temp_size = metadata.len();
+            const CHUNK_SIZE: u64 = 64 * 1024;
+            let chunk_index = temp_size / CHUNK_SIZE;
+            let aligned_bytes = chunk_index * CHUNK_SIZE;
+
+            let file_open_res = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path);
+
+            let mut file = match file_open_res {
+                Ok(f) => f,
+                Err(e) => {
+                    state.print_system(&format!("Failed to open temporary file: {e}"));
+                    return InputAction::Continue;
+                }
+            };
+
+            if let Err(e) = file.set_len(aligned_bytes) {
+                state.print_system(&format!("Failed to truncate temporary file: {e}"));
                 return InputAction::Continue;
             }
+
+            if let Err(e) = file.seek(std::io::SeekFrom::Start(aligned_bytes)) {
+                state.print_system(&format!("Failed to seek temporary file: {e}"));
+                return InputAction::Continue;
+            }
+
+            (file, chunk_index, aligned_bytes)
+        } else {
+            let file = match std::fs::File::create(&temp_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    state.print_system(&format!("Failed to create temporary file: {e}"));
+                    return InputAction::Continue;
+                }
+            };
+            (file, 0, 0)
         };
 
         let active_download = ActiveDownload {
@@ -743,8 +785,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             filename: offer.filename.clone(),
             size: offer.size,
             sender: offer.sender,
-            received_bytes: 0,
-            next_chunk_index: 0,
+            received_bytes,
+            next_chunk_index: start_chunk_index,
             file_handle,
             temp_path,
             start_time: std::time::Instant::now(),
@@ -754,11 +796,19 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         state
             .downloads
             .insert(offer.file_id.clone(), active_download);
-        state.print_system(&format!("Starting download of {}...", offer.filename));
+
+        if start_chunk_index > 0 {
+            state.print_system(&format!(
+                "Resuming download of {} from chunk {} ({} bytes already downloaded)...",
+                offer.filename, start_chunk_index, received_bytes
+            ));
+        } else {
+            state.print_system(&format!("Starting download of {}...", offer.filename));
+        }
 
         let request = FileChunkRequest {
             file_id: offer.file_id.clone(),
-            chunk_index: 0,
+            chunk_index: start_chunk_index,
         };
         let req_id = swarm
             .behaviour_mut()
@@ -1397,11 +1447,10 @@ fn handle_request_response_event(
             {
                 let display_peer = state.display_name(&peer);
                 state.print_system(&format!(
-                    "❌ Download of {} failed: connection error with {} ({})",
+                    "❌ Download of {} failed: connection error with {} ({}). Run /download again to resume.",
                     download.filename, display_peer, error
                 ));
                 drop(download.file_handle);
-                let _ = std::fs::remove_file(download.temp_path);
             }
         }
         Event::InboundFailure {
@@ -1522,12 +1571,11 @@ fn handle_chunk_response(
         Ok(bytes) => bytes,
         Err(e) => {
             state.print_system(&format!(
-                "❌ Download of {} failed: peer error: {}",
+                "❌ Download of {} failed: peer error: {}. Run /download again to resume.",
                 filename, e
             ));
             if let Some(d) = state.downloads.remove(&file_id) {
                 drop(d.file_handle);
-                let _ = std::fs::remove_file(d.temp_path);
             }
             return;
         }
