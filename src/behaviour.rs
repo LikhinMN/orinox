@@ -8,6 +8,20 @@ use libp2p::kad::store::MemoryStore;
 use libp2p::swarm::NetworkBehaviour;
 use libp2p::{dcutr, gossipsub, identify, kad, mdns, relay};
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct FileChunkRequest {
+    pub file_id: String,
+    pub chunk_index: u64,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct FileChunkResponse {
+    pub file_id: String,
+    pub chunk_index: u64,
+    pub data: Result<Vec<u8>, String>,
+    pub is_last: bool,
+}
+
 #[derive(NetworkBehaviour)]
 pub struct Behaviour {
     pub gossipsub: gossipsub::Behaviour,
@@ -16,6 +30,8 @@ pub struct Behaviour {
     pub relay_client: relay::client::Behaviour,
     pub dcutr: dcutr::Behaviour,
     pub identify: identify::Behaviour,
+    pub request_response:
+        libp2p::request_response::json::Behaviour<FileChunkRequest, FileChunkResponse>,
 }
 
 pub type OrinoxBehaviour = Behaviour;
@@ -76,6 +92,16 @@ pub fn create_behaviour(
         keypair.public(),
     ));
 
+    // 6. RequestResponse
+    let protocols = std::iter::once((
+        libp2p::StreamProtocol::new("/orinox/file-transfer/1.0.0"),
+        libp2p::request_response::ProtocolSupport::Full,
+    ));
+    let request_response = libp2p::request_response::json::Behaviour::<
+        FileChunkRequest,
+        FileChunkResponse,
+    >::new(protocols, libp2p::request_response::Config::default());
+
     Ok((
         Behaviour {
             gossipsub,
@@ -84,6 +110,7 @@ pub fn create_behaviour(
             relay_client,
             dcutr,
             identify,
+            request_response,
         },
         relay_transport,
     ))

@@ -2,6 +2,9 @@ use chrono::Utc;
 use libp2p::{PeerId, gossipsub};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::storage::Storage;
 use crate::ui::DisplayMessage;
@@ -16,11 +19,35 @@ pub struct ChatMessage {
     pub file: Option<FilePayload>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct FilePayload {
     pub filename: String,
-    pub data: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileOffer {
+    pub file_id: String,
+    pub filename: String,
+    pub size: u64,
+    pub sender: PeerId,
+}
+
+pub struct ActiveDownload {
+    pub file_id: String,
+    pub filename: String,
+    pub size: u64,
+    pub sender: PeerId,
+    pub received_bytes: u64,
+    pub next_chunk_index: u64,
+    pub file_handle: File,
+    pub temp_path: PathBuf,
+    pub start_time: Instant,
+    pub current_request_id: Option<libp2p::request_response::OutboundRequestId>,
 }
 
 pub struct PendingMessage {
@@ -48,6 +75,11 @@ pub struct ChatState {
 
     // TUI additions
     pub messages: Vec<DisplayMessage>,
+
+    // Direct P2P File Sharing structures
+    pub offered_files: HashMap<String, (String, PathBuf)>,
+    pub available_files: HashMap<String, FileOffer>,
+    pub downloads: HashMap<String, ActiveDownload>,
 }
 
 impl ChatState {

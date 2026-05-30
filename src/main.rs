@@ -7,7 +7,9 @@ use libp2p::PeerId;
 use libp2p::gossipsub;
 use libp2p::mdns::Event as MdnsEvent;
 use libp2p::swarm::SwarmEvent;
-use orinox::behaviour::{GOSSIPSUB_TOPIC, OrinoxBehaviourEvent};
+use orinox::behaviour::{
+    FileChunkRequest, FileChunkResponse, GOSSIPSUB_TOPIC, OrinoxBehaviourEvent,
+};
 use orinox::identity::get_or_create_identity;
 use orinox::storage::{HistoryEntry, Storage};
 use orinox::swarm::{OrinoxSwarm, create_swarm};
@@ -15,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use tracing_subscriber::EnvFilter;
 
+#[allow(dead_code)]
 const MAX_FILE_SIZE: u64 = 512 * 1024; // 512 KiB limit for file transfers
 
 #[derive(ValueEnum, Debug, Clone)]
@@ -55,7 +58,9 @@ struct Args {
     name: Option<String>,
 }
 
-use orinox::state::{ChatMessage, ChatState, FilePayload, PendingMessage};
+use orinox::state::{
+    ActiveDownload, ChatMessage, ChatState, FileOffer, FilePayload, PendingMessage,
+};
 
 /// Return value from [`handle_input`] telling the event loop what to do next.
 enum InputAction {
@@ -82,6 +87,7 @@ fn build_chat_payload(username: &str, message: &str) -> Result<String, serde_jso
     })
 }
 
+#[allow(dead_code)]
 fn build_file_payload(
     username: &str,
     filename: &str,
@@ -93,8 +99,28 @@ fn build_file_payload(
         timestamp: Some(now_epoch_ms()),
         file: Some(FilePayload {
             filename: filename.to_string(),
-            data: BASE64.encode(data),
+            data: Some(BASE64.encode(data)),
             size: data.len() as u64,
+            file_id: None,
+        }),
+    })
+}
+
+fn build_file_offer_payload(
+    username: &str,
+    filename: &str,
+    size: u64,
+    file_id: &str,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&ChatMessage {
+        username: username.to_string(),
+        message: format!("📎 Offered file: {filename}"),
+        timestamp: Some(now_epoch_ms()),
+        file: Some(FilePayload {
+            filename: filename.to_string(),
+            size,
+            file_id: Some(file_id.to_string()),
+            data: None,
         }),
     })
 }
@@ -195,7 +221,11 @@ fn handle_received_file(
         return;
     }
 
-    let decoded = match BASE64.decode(&file.data) {
+    let data_str = match &file.data {
+        Some(d) => d,
+        None => return,
+    };
+    let decoded = match BASE64.decode(data_str) {
         Ok(d) => d,
         Err(e) => {
             state.print_system(&format!("Failed to decode file data: {e}"));
@@ -569,7 +599,7 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         return InputAction::Continue;
     }
 
-    // /send <path> — share a file with the current room via gossipsub.
+    // /send <path> — offer a file for peer download.
     if let Some(path_str) = text.strip_prefix("/send ") {
         let path_str = path_str.trim();
         if path_str.is_empty() {
@@ -591,23 +621,12 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             }
         };
 
-        if metadata.len() > MAX_FILE_SIZE {
-            state.print_system(&format!(
-                "File too large ({} bytes). Maximum is {} bytes ({} KiB).",
-                metadata.len(),
-                MAX_FILE_SIZE,
-                MAX_FILE_SIZE / 1024
-            ));
+        let file_size = metadata.len();
+        if file_size > 1024 * 1024 * 1024 {
+            // 1 GiB limit
+            state.print_system("File is too large (limit is 1 GiB)");
             return InputAction::Continue;
         }
-
-        let data = match std::fs::read(path) {
-            Ok(d) => d,
-            Err(e) => {
-                state.print_system(&format!("Failed to read file: {e}"));
-                return InputAction::Continue;
-            }
-        };
 
         let filename = path
             .file_name()
@@ -615,13 +634,29 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
             .to_string_lossy()
             .to_string();
 
-        let payload = match build_file_payload(&state.local_username, &filename, &data) {
+        // Generate unique random file_id
+        let random_bytes: [u8; 16] = rand::random();
+        let file_id = random_bytes
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+
+        let absolute_path = match std::fs::canonicalize(path) {
             Ok(p) => p,
-            Err(e) => {
-                state.print_system(&format!("Failed to serialize file payload: {e}"));
-                return InputAction::Continue;
-            }
+            Err(_) => path.to_path_buf(),
         };
+        state
+            .offered_files
+            .insert(file_id.clone(), (filename.clone(), absolute_path));
+
+        let payload =
+            match build_file_offer_payload(&state.local_username, &filename, file_size, &file_id) {
+                Ok(p) => p,
+                Err(e) => {
+                    state.print_system(&format!("Failed to serialize file offer payload: {e}"));
+                    return InputAction::Continue;
+                }
+            };
 
         match swarm
             .behaviour_mut()
@@ -630,22 +665,110 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         {
             Ok(_) => {
                 let topic = state.current_topic_name.clone();
+                let short_id = &file_id[..8];
                 state.print_message(
                     "you",
                     &topic,
-                    &format!("📎 Sent file: {filename} ({} bytes)", data.len()),
+                    &format!("📎 Offered file: {filename} ({file_size} bytes) | ID: {short_id}"),
                 );
             }
             Err(gossipsub::PublishError::InsufficientPeers) => {
-                state.print_system("Waiting for peers to join... File queued.");
+                state.print_system("Waiting for peers to join... File offer queued.");
                 state.pending_messages.push_back(PendingMessage {
                     payload: payload.into_bytes(),
-                    display: format!("[{}]: 📎 Sent file: {filename}", state.current_topic_name),
+                    display: format!("[{}] 📎 Offered file: {filename}", state.current_topic_name),
                     topic: state.current_topic.clone(),
                 });
             }
             Err(e) => state.print_system(&format!("Failed to send file: {e}")),
         }
+        return InputAction::Continue;
+    }
+
+    // /download <file_id_or_short_id> — download an offered file.
+    if let Some(download_input) = text.strip_prefix("/download ") {
+        let download_input = download_input.trim();
+        if download_input.is_empty() {
+            state.print_system("Usage: /download <file_id_or_short_id>");
+            return InputAction::Continue;
+        }
+
+        let matched_offers: Vec<FileOffer> = state
+            .available_files
+            .values()
+            .filter(|offer| offer.file_id.starts_with(download_input))
+            .cloned()
+            .collect();
+
+        if matched_offers.is_empty() {
+            state.print_system(&format!("No offered file matches ID: {download_input}"));
+            return InputAction::Continue;
+        }
+
+        if matched_offers.len() > 1 {
+            state.print_system(&format!(
+                "Multiple offered files match ID prefix: {download_input}. Please be more specific."
+            ));
+            return InputAction::Continue;
+        }
+
+        let offer = &matched_offers[0];
+
+        if state.downloads.contains_key(&offer.file_id) {
+            state.print_system(&format!(
+                "Download already in progress for file: {}",
+                offer.filename
+            ));
+            return InputAction::Continue;
+        }
+
+        let recv_dir = Path::new(".").join(".orinox").join("received_files");
+        if let Err(e) = std::fs::create_dir_all(&recv_dir) {
+            state.print_system(&format!("Failed to create received_files directory: {e}"));
+            return InputAction::Continue;
+        }
+
+        let temp_filename = format!(".tmp_{}", offer.file_id);
+        let temp_path = recv_dir.join(temp_filename);
+        let file_handle = match std::fs::File::create(&temp_path) {
+            Ok(f) => f,
+            Err(e) => {
+                state.print_system(&format!("Failed to create temporary file: {e}"));
+                return InputAction::Continue;
+            }
+        };
+
+        let active_download = ActiveDownload {
+            file_id: offer.file_id.clone(),
+            filename: offer.filename.clone(),
+            size: offer.size,
+            sender: offer.sender,
+            received_bytes: 0,
+            next_chunk_index: 0,
+            file_handle,
+            temp_path,
+            start_time: std::time::Instant::now(),
+            current_request_id: None,
+        };
+
+        state
+            .downloads
+            .insert(offer.file_id.clone(), active_download);
+        state.print_system(&format!("Starting download of {}...", offer.filename));
+
+        let request = FileChunkRequest {
+            file_id: offer.file_id.clone(),
+            chunk_index: 0,
+        };
+        let req_id = swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&offer.sender, request);
+
+        if let Some(download) = state.downloads.get_mut(&offer.file_id) {
+            download.current_request_id = Some(req_id);
+        }
+
         return InputAction::Continue;
     }
 
@@ -662,7 +785,8 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
         state.print_system("  /alias <peer> <name>    - Assign a human-readable alias to a PeerId");
         state.print_system("  /aliases                - Show all set peer aliases");
         state.print_system("  /dm <peer> <msg>        - Send an encrypted direct message");
-        state.print_system("  /send <file_path>       - Share a file (up to 512 KiB) in the room");
+        state.print_system("  /send <file_path>       - Offer a file for peer download");
+        state.print_system("  /download <id>          - Download an offered file by ID");
         state.print_system("  /history [N]            - View last N messages (default 20)");
         state.print_system("  /ban <peer> [reason]    - Ignore messages from a peer");
         state.print_system("  /unban <peer>           - Stop ignoring a peer");
@@ -677,7 +801,7 @@ fn handle_input(text: &str, swarm: &mut OrinoxSwarm, state: &mut ChatState) -> I
     // Catch unrecognized slash commands before treating as a chat message.
     if text.starts_with('/') {
         state.print_system(&format!(
-            "Unknown command: {text}. Available: /help, /name, /peers, /join, /leave, /current, /rooms, /alias, /aliases, /dm, /send, /history, /ban, /unban, /bans, /exit"
+            "Unknown command: {text}. Available: /help, /name, /peers, /join, /leave, /current, /rooms, /alias, /aliases, /dm, /send, /download, /history, /ban, /unban, /bans, /exit"
         ));
         return InputAction::Continue;
     }
@@ -796,6 +920,9 @@ async fn main() {
         input_history: Vec::new(),
         history_index: None,
         messages: Vec::new(),
+        offered_files: HashMap::new(),
+        available_files: HashMap::new(),
+        downloads: HashMap::new(),
     };
 
     let mut swarm = match create_swarm(&keypair) {
@@ -1022,24 +1149,65 @@ pub fn handle_swarm_event(
 
                     if let Some(file_data) = chat.file {
                         let file_size = file_data.size;
-                        if is_dm {
-                            state.print_message_with_timestamp(
-                                &display_sender,
-                                "DM",
-                                &format!("Sent file {} ({} bytes)", file_data.filename, file_size),
-                                chat.timestamp,
+                        if let Some(ref file_id) = file_data.file_id {
+                            let offer = FileOffer {
+                                file_id: file_id.clone(),
+                                filename: file_data.filename.clone(),
+                                size: file_size,
+                                sender,
+                            };
+                            state.available_files.insert(file_id.clone(), offer);
+
+                            let short_id = &file_id[..8];
+                            let offer_msg = format!(
+                                "📎 Offered file: {} ({} bytes) | ID: {} | Type '/download {}' to fetch",
+                                file_data.filename, file_size, short_id, short_id
                             );
+
+                            if is_dm {
+                                state.print_message_with_timestamp(
+                                    &display_sender,
+                                    "DM",
+                                    &offer_msg,
+                                    chat.timestamp,
+                                );
+                            } else {
+                                state.print_message_with_timestamp(
+                                    &display_sender,
+                                    &topic_label,
+                                    &offer_msg,
+                                    chat.timestamp,
+                                );
+                            }
                         } else {
-                            state.print_message_with_timestamp(
+                            if is_dm {
+                                state.print_message_with_timestamp(
+                                    &display_sender,
+                                    "DM",
+                                    &format!(
+                                        "Sent file {} ({} bytes)",
+                                        file_data.filename, file_size
+                                    ),
+                                    chat.timestamp,
+                                );
+                            } else {
+                                state.print_message_with_timestamp(
+                                    &display_sender,
+                                    &topic_label,
+                                    &format!(
+                                        "Sent file {} ({} bytes)",
+                                        file_data.filename, file_size
+                                    ),
+                                    chat.timestamp,
+                                );
+                            }
+                            handle_received_file(
+                                Path::new("."),
+                                &file_data,
                                 &display_sender,
-                                &topic_label,
-                                &format!("Sent file {} ({} bytes)", file_data.filename, file_size),
-                                chat.timestamp,
+                                state,
                             );
                         }
-
-                        // Auto-save the file to received_files directory
-                        handle_received_file(Path::new("."), &file_data, &display_sender, state);
                     } else {
                         if is_dm {
                             state.print_message_with_timestamp(
@@ -1130,17 +1298,14 @@ pub fn handle_swarm_event(
                 } if is_new_peer && peer != local_peer_id && !known_peers.contains(&peer) => {
                     known_peers.insert(peer);
                     let display = state.display_name(&peer);
-                    state.print_system(&format!(
-                        "Discovered peer via Kademlia: {display} ({peer})"
-                    ));
+                    state
+                        .print_system(&format!("Discovered peer via Kademlia: {display} ({peer})"));
                     swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer);
 
                     if !swarm.is_connected(&peer) {
                         let first_addr = addresses.iter().next();
                         if let Some(addr) = first_addr {
-                            state.print_system(&format!(
-                                "Connecting to {display} via {addr}"
-                            ));
+                            state.print_system(&format!("Connecting to {display} via {addr}"));
                             let _ = swarm.dial(addr.clone());
                         }
                     }
@@ -1162,6 +1327,9 @@ pub fn handle_swarm_event(
         SwarmEvent::Behaviour(OrinoxBehaviourEvent::Dcutr(_event)) => {
             // DCUtR events can be logged if needed
         }
+        SwarmEvent::Behaviour(OrinoxBehaviourEvent::RequestResponse(event)) => {
+            handle_request_response_event(event, swarm, state);
+        }
         SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => match peer_id {
             Some(peer_id) => {
                 state.print_system(&format!("Outgoing connection error to {peer_id}: {error}"))
@@ -1181,5 +1349,286 @@ pub fn handle_swarm_event(
             state.print_system(&format!("Listening on {address}"));
         }
         _ => {}
+    }
+}
+
+fn handle_request_response_event(
+    event: libp2p::request_response::Event<FileChunkRequest, FileChunkResponse>,
+    swarm: &mut OrinoxSwarm,
+    state: &mut ChatState,
+) {
+    use libp2p::request_response::{Event, Message};
+
+    match event {
+        Event::Message { peer, message } => match message {
+            Message::Request {
+                request_id: _,
+                request,
+                channel,
+            } => {
+                let response = handle_chunk_request(request, state);
+                let _ = swarm
+                    .behaviour_mut()
+                    .request_response
+                    .send_response(channel, response);
+            }
+            Message::Response {
+                request_id,
+                response,
+            } => {
+                handle_chunk_response(response, request_id, peer, swarm, state);
+            }
+        },
+        Event::OutboundFailure {
+            peer,
+            request_id,
+            error,
+        } => {
+            let mut failed_file_id = None;
+            for (file_id, download) in &state.downloads {
+                if download.current_request_id == Some(request_id) {
+                    failed_file_id = Some(file_id.clone());
+                    break;
+                }
+            }
+
+            if let Some(download) =
+                failed_file_id.and_then(|file_id| state.downloads.remove(&file_id))
+            {
+                let display_peer = state.display_name(&peer);
+                state.print_system(&format!(
+                    "❌ Download of {} failed: connection error with {} ({})",
+                    download.filename, display_peer, error
+                ));
+                drop(download.file_handle);
+                let _ = std::fs::remove_file(download.temp_path);
+            }
+        }
+        Event::InboundFailure {
+            peer: _,
+            request_id: _,
+            error: _,
+        } => {}
+        _ => {}
+    }
+}
+
+fn handle_chunk_request(request: FileChunkRequest, state: &mut ChatState) -> FileChunkResponse {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK_SIZE: u64 = 64 * 1024; // 64 KiB chunks
+
+    let offered = match state.offered_files.get(&request.file_id) {
+        Some(o) => o,
+        None => {
+            return FileChunkResponse {
+                file_id: request.file_id,
+                chunk_index: request.chunk_index,
+                data: Err("File not offered by this peer".to_string()),
+                is_last: true,
+            };
+        }
+    };
+
+    let path = &offered.1;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            return FileChunkResponse {
+                file_id: request.file_id,
+                chunk_index: request.chunk_index,
+                data: Err(format!("Failed to open file: {e}")),
+                is_last: true,
+            };
+        }
+    };
+
+    let metadata = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            return FileChunkResponse {
+                file_id: request.file_id,
+                chunk_index: request.chunk_index,
+                data: Err(format!("Failed to read metadata: {e}")),
+                is_last: true,
+            };
+        }
+    };
+
+    let file_size = metadata.len();
+    let offset = request.chunk_index * CHUNK_SIZE;
+
+    if offset >= file_size {
+        return FileChunkResponse {
+            file_id: request.file_id,
+            chunk_index: request.chunk_index,
+            data: Ok(Vec::new()),
+            is_last: true,
+        };
+    }
+
+    if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+        return FileChunkResponse {
+            file_id: request.file_id,
+            chunk_index: request.chunk_index,
+            data: Err(format!("Seek failed: {e}")),
+            is_last: true,
+        };
+    }
+
+    let remaining = file_size - offset;
+    let to_read = remaining.min(CHUNK_SIZE) as usize;
+    let mut buffer = vec![0u8; to_read];
+
+    match file.read_exact(&mut buffer) {
+        Ok(_) => {
+            let is_last = offset + to_read as u64 >= file_size;
+            FileChunkResponse {
+                file_id: request.file_id,
+                chunk_index: request.chunk_index,
+                data: Ok(buffer),
+                is_last,
+            }
+        }
+        Err(e) => FileChunkResponse {
+            file_id: request.file_id,
+            chunk_index: request.chunk_index,
+            data: Err(format!("Read failed: {e}")),
+            is_last: true,
+        },
+    }
+}
+
+fn handle_chunk_response(
+    response: FileChunkResponse,
+    _request_id: libp2p::request_response::OutboundRequestId,
+    peer: PeerId,
+    swarm: &mut OrinoxSwarm,
+    state: &mut ChatState,
+) {
+    use std::io::Write;
+
+    let file_id = response.file_id.clone();
+
+    // First, inspect download metadata in a short read-only borrow block
+    let (filename, total_size) = {
+        let download = match state.downloads.get(&file_id) {
+            Some(d) => d,
+            None => return,
+        };
+        (download.filename.clone(), download.size)
+    };
+
+    let chunk_bytes = match response.data {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            state.print_system(&format!(
+                "❌ Download of {} failed: peer error: {}",
+                filename, e
+            ));
+            if let Some(d) = state.downloads.remove(&file_id) {
+                drop(d.file_handle);
+                let _ = std::fs::remove_file(d.temp_path);
+            }
+            return;
+        }
+    };
+
+    // Write chunk using a short block
+    let write_result = {
+        let download = match state.downloads.get_mut(&file_id) {
+            Some(d) => d,
+            None => return,
+        };
+        if response.chunk_index != download.next_chunk_index {
+            return;
+        }
+        download.file_handle.write_all(&chunk_bytes)
+    };
+
+    if let Err(e) = write_result {
+        state.print_system(&format!(
+            "❌ Download of {} failed: write error: {}",
+            filename, e
+        ));
+        if let Some(d) = state.downloads.remove(&file_id) {
+            drop(d.file_handle);
+            let _ = std::fs::remove_file(d.temp_path);
+        }
+        return;
+    }
+
+    // Update progress using a short block
+    let (new_received_bytes, new_next_chunk_index) = {
+        let download = match state.downloads.get_mut(&file_id) {
+            Some(d) => d,
+            None => return,
+        };
+        download.received_bytes += chunk_bytes.len() as u64;
+        download.next_chunk_index += 1;
+        (download.received_bytes, download.next_chunk_index)
+    };
+
+    let prev_progress_mb = (new_received_bytes - chunk_bytes.len() as u64) / (1024 * 1024);
+    let curr_progress_mb = new_received_bytes / (1024 * 1024);
+
+    if curr_progress_mb > prev_progress_mb && !response.is_last {
+        let percent = if total_size > 0 {
+            (new_received_bytes * 100) / total_size
+        } else {
+            0
+        };
+        state.print_system(&format!(
+            "Downloading {}... {}% ({} MiB)",
+            filename, percent, curr_progress_mb
+        ));
+    }
+
+    if response.is_last {
+        if let Some(d) = state.downloads.remove(&file_id) {
+            drop(d.file_handle);
+
+            let recv_dir = Path::new(".").join(".orinox").join("received_files");
+            let safe_name = Path::new(&d.filename)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let dest_path = recv_dir.join(safe_name.as_ref());
+
+            if let Err(e) = std::fs::rename(&d.temp_path, &dest_path) {
+                state.print_system(&format!(
+                    "❌ Failed to save downloaded file {}: {}",
+                    d.filename, e
+                ));
+                let _ = std::fs::remove_file(d.temp_path);
+            } else {
+                let duration = d.start_time.elapsed().as_secs_f64();
+                let speed = if duration > 0.0 {
+                    (d.received_bytes as f64) / (1024.0 * 1024.0) / duration
+                } else {
+                    0.0
+                };
+                let display_peer = state.display_name(&peer);
+                state.print_system(&format!(
+                    "✅ Downloaded {} from {} in {:.2}s ({:.2} MiB/s). Saved to {}",
+                    d.filename,
+                    display_peer,
+                    duration,
+                    speed,
+                    dest_path.display()
+                ));
+            }
+        }
+    } else {
+        let request = FileChunkRequest {
+            file_id: file_id.clone(),
+            chunk_index: new_next_chunk_index,
+        };
+        let req_id = swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer, request);
+        if let Some(download) = state.downloads.get_mut(&file_id) {
+            download.current_request_id = Some(req_id);
+        }
     }
 }
