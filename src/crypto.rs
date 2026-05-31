@@ -5,6 +5,7 @@ use chacha20poly1305::{
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use libp2p::PeerId;
 use libp2p::identity::Keypair;
+use sha2::{Digest, Sha512};
 
 #[derive(Debug)]
 pub enum CryptoError {
@@ -34,8 +35,11 @@ pub fn derive_shared_secret(
         .clone()
         .try_into_ed25519()
         .map_err(|_| CryptoError::InvalidPeerId)?;
+    let mut hasher = Sha512::new();
+    hasher.update(local_ed.secret().as_ref());
+    let hash = hasher.finalize();
     let mut secret_bytes = [0u8; 32];
-    secret_bytes.copy_from_slice(local_ed.secret().as_ref());
+    secret_bytes.copy_from_slice(&hash[0..32]);
     let x25519_secret = x25519_dalek::StaticSecret::from(secret_bytes);
 
     // 2. Get remote's X25519 public key from their PeerId (which embeds Ed25519 pubkey)
