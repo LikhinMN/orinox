@@ -11,10 +11,9 @@ fn creates_identity_file_when_missing() {
 
     assert!(tmp.path().join(".orinox/identity.key").exists());
     assert!(
-        key.to_protobuf_encoding()
+        !key.to_protobuf_encoding()
             .expect("created key should be encodable")
-            .len()
-            > 0
+            .is_empty()
     );
 }
 

@@ -1,20 +1,37 @@
+use libp2p::core::upgrade::Version;
+use libp2p::identity::Keypair;
+use libp2p::swarm::Swarm;
+use libp2p::{SwarmBuilder, Transport};
+use libp2p::{noise, tcp, yamux};
+
 use crate::behaviour::{OrinoxBehaviour, create_behaviour};
-use crate::transport::build_tcp_transport;
-use libp2p::swarm::{Config, Swarm};
-use std::io;
-use std::time::Duration;
 
 pub type OrinoxSwarm = Swarm<OrinoxBehaviour>;
 
-pub fn create_swarm(keypair: &libp2p::identity::Keypair) -> Result<OrinoxSwarm, io::Error> {
-    let peer_id = libp2p::PeerId::from_public_key(&keypair.public());
-    let transport = build_tcp_transport(keypair)?;
-    let behaviour = create_behaviour(keypair)?;
+/// Construct a libp2p Swarm with TCP/Noise/Yamux + Relay.
+pub fn create_swarm(keypair: &Keypair) -> Result<OrinoxSwarm, Box<dyn std::error::Error>> {
+    let (behaviour, relay_transport) = create_behaviour(keypair)?;
 
-    Ok(Swarm::new(
-        transport,
-        behaviour,
-        peer_id,
-        Config::with_tokio_executor().with_idle_connection_timeout(Duration::from_secs(60 * 60)),
-    ))
+    let tcp_transport = tcp::tokio::Transport::default();
+
+    // Combine TCP transport with Relay transport
+    let transport = libp2p::core::transport::OrTransport::new(relay_transport, tcp_transport)
+        .upgrade(Version::V1)
+        .authenticate(noise::Config::new(keypair)?)
+        .multiplex(yamux::Config::default())
+        .timeout(std::time::Duration::from_secs(20))
+        .boxed();
+
+    let swarm = SwarmBuilder::with_existing_identity(keypair.clone())
+        .with_tokio()
+        .with_other_transport(|_key| transport)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+        .with_behaviour(|_key| behaviour)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+        .with_swarm_config(|config| {
+            config.with_idle_connection_timeout(std::time::Duration::from_secs(60 * 60))
+        })
+        .build();
+
+    Ok(swarm)
 }

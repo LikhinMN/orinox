@@ -65,7 +65,14 @@ orinox --help
 
 ## In-Chat Commands
 - `/name <new_name>`: Change your local username
-- `/peers`: List connected peers
+- `/peers`: List connected peers (shows aliases if set)
+- `/alias <peer_id> <name>`: Assign a human-readable alias to a peer
+- `/aliases`: List all set peer aliases
+- `/dm <peer_id_or_alias> <msg>`: Send a direct message to a specific peer
+- `/join <room>`: Subscribe to and switch to a named room
+- `/leave`: Unsubscribe from the current room and return to `orinox-global`
+- `/current`: Show the name of the current active room
+- `/rooms`: List all rooms you are subscribed to
 - `/exit`: Exit the application
 
 ## Identity and Storage
